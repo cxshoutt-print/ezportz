@@ -1913,9 +1913,24 @@ impl Blocks {
     }
 
     fn insert_all(&mut self, blocks: std::ops::Range<usize>) {
-        for block in blocks {
-            self.insert(block);
+        if blocks.is_empty() {
+            return;
         }
+        // One private-tree lookup per word, preserving every existing bit.
+        for word in blocks.start / 64..blocks.end.div_ceil(64) {
+            let piece = self.0.entry(word / Blocks::WORDS)
+                .or_insert_with(|| Box::new([0; Blocks::WORDS]));
+            piece[word % Blocks::WORDS] |= in_word(word * 64, blocks.start, blocks.end);
+        }
+    }
+
+    /// Every block in the span is present. Empty or reversed spans have
+    /// no required blocks; this reads only the private, locked bitmap.
+    fn covers(&self, first: usize, last: usize) -> bool {
+        first >= last || (first / 64..last.div_ceil(64)).all(|word| {
+            let needed = in_word(word * 64, first, last);
+            self.word(word) & needed == needed
+        })
     }
 
     /// Those of `range`, in order.
@@ -2399,7 +2414,7 @@ fn guard_locked(
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
-        if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !unsettled(first, last) {
+        if g.clean.covers(first, last) && !BESIDE.any(first, last) && !unsettled(first, last) {
             // Nothing written, mapped or new since the range was last taken.
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
@@ -3802,6 +3817,118 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    #[test]
+    fn guard_bitmap_insert_all_matches_scalar_boundaries() {
+        let piece = Blocks::IN_PIECE;
+        let existing = [0, 2, 63, 65, piece - 4, piece, piece + 8, 2 * piece + 70];
+        let spans = [
+            (0, 0), (7, 3), (8 * piece + 5, 8 * piece + 5),
+            (8 * piece + 9, 8 * piece + 5), (9 * piece, 8 * piece),
+            (0, 1), (13, 14), (63, 64), (63, 65), (1, 63),
+            (1, 64), (0, 64), (64, 65), (62, 130),
+            (piece - 3, piece + 5), (2 * piece - 1, 2 * piece + 65),
+        ];
+        for (first, last) in spans {
+            let mut actual = Blocks::new();
+            let mut scalar = Blocks::new();
+            for block in existing {
+                actual.insert(block);
+                scalar.insert(block);
+            }
+            actual.insert_all(first..last);
+            for block in first..last {
+                scalar.insert(block);
+            }
+            // Compare allocated pieces too: an empty insertion must not
+            // allocate an all-zero piece or disturb a preexisting bit.
+            assert!(actual.0 == scalar.0, "insert span {first}..{last}");
+        }
+    }
+
+    #[test]
+    fn guard_bitmap_covers_matches_sparse_scalar_reference() {
+        let piece = Blocks::IN_PIECE;
+        let mut blocks = Blocks::new();
+        for block in (0..200).chain(piece - 70..piece + 130) {
+            if block % 7 != 2 {
+                blocks.insert(block);
+            }
+        }
+        for block in 64..128 {
+            blocks.insert(block);
+        }
+        let starts = [0, 1, 2, 5, 63, 64, 65, 127, 128, 129,
+                      piece - 65, piece - 64, piece - 1, piece,
+                      piece + 1, piece + 64, 3 * piece];
+        for first in starts {
+            for len in [0, 1, 2, 15, 63, 64, 65, 128] {
+                let last = first + len;
+                let expected = (first..last).all(|block| blocks.contains(block));
+                assert_eq!(blocks.covers(first, last), expected, "cover span {first}..{last}");
+                // The production predicate being replaced, for valid bounds.
+                assert_eq!(blocks.covers(first, last),
+                           blocks.range(first..last).count() == last - first);
+            }
+        }
+        for (first, last) in [(65, 64), (piece + 1, piece - 1), (0, 0)] {
+            assert!(blocks.covers(first, last), "empty/reversed cover span {first}..{last}");
+        }
+    }
+
+    #[test]
+    fn guard_bitmap_large_clean_range_preserves_holes_and_neighbors() {
+        let (first, last) = (Blocks::IN_PIECE - 19, 2 * Blocks::IN_PIECE + 73);
+        let mut actual = Blocks::new();
+        let mut scalar = Blocks::new();
+        actual.insert(first - 1);
+        scalar.insert(first - 1);
+        actual.insert(last);
+        scalar.insert(last);
+        actual.insert_all(first..last);
+        for block in first..last {
+            scalar.insert(block);
+        }
+        assert!(actual.0 == scalar.0);
+        assert!(actual.covers(first, last));
+        assert_eq!(actual.covers(first, last), (first..last).all(|block| scalar.contains(block)));
+        for hole in [first, first + 64, Blocks::IN_PIECE, last - 1] {
+            assert!(actual.remove(hole));
+            assert!(scalar.remove(hole));
+            assert!(!actual.covers(first, last));
+            assert!(actual.0 == scalar.0);
+            actual.insert_all(hole..hole + 1);
+            scalar.insert(hole);
+            assert!(actual.covers(first, last));
+            assert!(actual.0 == scalar.0);
+        }
+        assert!(actual.contains(first - 1) && actual.contains(last));
+    }
+
+    #[test]
+    fn guard_bitmap_high_address_masks_match_scalar_reference() {
+        let top = usize::MAX;
+        for (first, last) in [
+            (top - 130, top - 65), (top - 65, top),
+            (top - 1, top), (top, top), (top, top - 1),
+        ] {
+            let mut actual = Blocks::new();
+            let mut scalar = Blocks::new();
+            actual.insert(top - 132);
+            scalar.insert(top - 132);
+            actual.insert_all(first..last);
+            for block in first..last {
+                scalar.insert(block);
+            }
+            assert!(actual.0 == scalar.0, "high insert span {first}..{last}");
+            assert_eq!(actual.covers(first, last),
+                       (first..last).all(|block| scalar.contains(block)));
+            for (from, to) in [(top - 132, top), (top - 66, top), (top - 1, top)] {
+                assert_eq!(actual.covers(from, to),
+                           (from..to).all(|block| scalar.contains(block)));
+            }
+        }
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {
