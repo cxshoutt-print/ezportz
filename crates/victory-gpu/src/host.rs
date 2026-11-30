@@ -917,6 +917,25 @@ pub(crate) static MADE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::
 /// their bytes.
 pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
+/// Optional five-second gauges from counters already maintained on object lifetimes. The domains
+/// are not additive: scratch spare is part of scratch total, and mirror spans may overlap.
+fn memory_gauges() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_GAUGES").is_some_and(|value| value == "1")) {
+        return;
+    }
+    let [mirror_objects, mirror_logical_span_bytes] = crate::shadow::live_mirror_spans();
+    let staging_footprint_bytes = crate::texture::live_staging_bytes();
+    let scratch_total_bytes = ALIVE[2].load(Ordering::Relaxed);
+    let scratch_spare_bytes = ALIVE[4].load(Ordering::Relaxed);
+    tracing::info!(
+        target: "victory_gpu::host::memory_gauges",
+        mirror_objects, mirror_logical_span_bytes, staging_footprint_bytes,
+        scratch_total_bytes, scratch_spare_bytes,
+        "live object count and accounted bytes; not physical residency or process commit; scratch spare is included in total"
+    );
+}
+
 /// About host lists, for the memory line: lists made by the host since the
 /// start; preludes made (a list's second allocator and list, made when it
 /// first needs one, [`lazy_prelude`]); and, in diagnostics builds, the
@@ -6995,6 +7014,7 @@ impl Host {
             ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
+            let detail = ask_split_enabled();
             match asked_first {
                 // Begun beside the first steps: waited for here. Made again,
                 // whole, if flights were waited for or settled since (what
@@ -7002,20 +7022,34 @@ impl Host {
                 // does not hold is asked: the ranges of the list of steps
                 // done on the card, which was made after it.
                 Some(first) => {
+                    let began = detail.then(std::time::Instant::now);
                     first.wait();
+                    ask_split_part(0, began);
                     ASKED_FIRST[0].fetch_add(1, Ordering::Relaxed);
+                    let began = detail.then(std::time::Instant::now);
                     if waited_for_flights || settled_for_sweep {
                         ASKED_FIRST[1].fetch_add(1, Ordering::Relaxed);
                         crate::watch::ask_once(&batch.ranges);
                     } else if crate::watch::ask_more(&batch.ranges) {
                         ASKED_FIRST[2].fetch_add(1, Ordering::Relaxed);
                     }
+                    ask_split_part(1, began);
                 }
-                None => crate::watch::ask_once(&batch.ranges),
+                None => {
+                    let began = detail.then(std::time::Instant::now);
+                    crate::watch::ask_once(&batch.ranges);
+                    ask_split_part(1, began);
+                }
             }
             // The view memory its lists refresh, guarded in one go (`crate::watch::guard_ahead`):
             // the refreshes then find it published.
-            crate::watch::guard_ahead(&guarded_refreshes(runs));
+            let began = detail.then(std::time::Instant::now);
+            let guarded = guarded_refreshes(runs);
+            ask_split_part(2, began);
+            let began = detail.then(std::time::Instant::now);
+            crate::watch::guard_ahead(&guarded);
+            drop(guarded); // As the former temporary: released before split.part(0).
+            ask_split_part(3, began);
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -9269,6 +9303,23 @@ impl std::hash::Hasher for AddressHash {
 /// ([`submit_split_line`]).
 static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
+/// Optional detail inside the existing asking timer, not additional preparing time:
+/// the early ask's remaining wait, synchronous ask/ask-more, collecting guard ranges,
+/// and executing the guard batch (including releasing that ranges vector).
+static ASK_SPLIT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn ask_split_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_SPLIT").is_some_and(|value| value == "1"))
+}
+
+fn ask_split_part(part: usize, began: Option<std::time::Instant>) {
+    // Disabled: no clock read, counter operation or new synchronization.
+    if let Some(began) = began {
+        ASK_SPLIT[part].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
 /// Diagnostics, since the last frame-rate line, of the refreshes done in front of a submission's
 /// steps ([`Batch::refresh_front`]): the bytes of the one span each copy is refreshed over (its
 /// lowest to its highest refreshed address), the bytes its refreshes ask for when only ranges
@@ -9409,6 +9460,15 @@ fn submit_split_line(frames: f64) {
         ms[14],
         ms[15],
     );
+    if ask_split_enabled() {
+        let detail: [f64; 4] = std::array::from_fn(|i| ASK_SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+        tracing::info!(
+            target: "victory_gpu::host::ask_split",
+            "asking detail per frame (VICTORY_ASK_SPLIT=1; inside the existing asking time): \
+             {:.3} ms early wait, {:.3} synchronous ask, {:.3} guard collection, {:.3} guard execution",
+            detail[0], detail[1], detail[2], detail[3],
+        );
+    }
     let [begun, made_again, more] = [0, 1, 2].map(|i| ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if begun > 0.0 {
         tracing::info!(
@@ -11051,6 +11111,7 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            memory_gauges();
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)

@@ -3283,6 +3283,13 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Live mirror objects and their logical guest-span bytes, including mirrors held only by lists,
+/// descriptors or snapshots. Excludes in-place wrappers; spans may overlap and include BAR-backed
+/// mappings. These are independent accounting loads, not host resource capacity, commit or residency.
+pub(crate) fn live_mirror_spans() -> [u64; 2] {
+    [LIVE[0].load(Ordering::Relaxed), LIVE[1].load(Ordering::Relaxed)]
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
