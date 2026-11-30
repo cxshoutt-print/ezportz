@@ -92,12 +92,83 @@ SHA-256 is `16C6DA951B3AC8BD544B1817B4A240B99F5EDEA338B4794A10E4CE97FD883E61`.
 The scene receipt SHA-256 is
 `19D408CEDF97AF52AEC99D91AFD8EF212CECE9377876F6B51B6E01A4E078B1DE`.
 
-The current `ask` timing combines early-task work/waiting, synchronous asking,
-guard-range collection and guard execution. The refresh bucket also includes
-both clean checks and actual updates. Counts alone do not show where the time
-went. A default-off diagnostic split at the existing call sites is the next CPU
-measurement; it must add no extra queries, protection changes or locks. Existing
-shared journal reads and reusable temporary buffers are already present.
+## Closed ASK_SPLIT and memory diagnostic
+
+The default-off call-site split and live memory gauges have now been measured
+in closed run `9a36a4d0d232496380d4bfde9d9c43b8`. It exited with code 0 at
+22:07:43 UTC, with the owned job drained and normal runtime, profile and source
+preserved. The diagnostic window was **22:06:20–22:07:30 UTC**: 64 complete
+paired reports, 720 native meter intervals and 68.974819 seconds between report
+anchors. Exact native elapsed time was not logged; exact FPS remains unknown.
+
+| Component | Frame-weighted wall time per native meter interval |
+|---|---:|
+| Submission preparation | 49.395 ms |
+| Asking, total | 13.814 ms |
+| Refreshes | 14.997 ms |
+| Early-worker wait, inside asking | 10.083 ms |
+| Synchronous asking, inside asking | 0.217 ms |
+| Guard-range collection, inside asking | 0.233 ms |
+| Guard execution, inside asking | 1.164 ms |
+
+The remaining early-worker wait accounts for **72.99% of asking**. It does not
+separate worker scheduling delay from the worker's unfinished `ask_once` work.
+The child times are already inside asking; do not add them to preparation.
+Totals are reconstructed from rounded rows weighted by their native meter
+counts. Independent counter resets prevent strict per-row conservation.
+
+The window recorded 720 FG-enabled presents, none disabled, and 1,440
+vendor-reported shown frames: **2.000 by those counters**, with status zero
+throughout. DLSS successes increased by 720 with no positive failure rows or
+matched OOM, device-loss or present-error events in the window. Sixty SDK
+slow-frame timer resets remained. These are not independent display measurements.
+
+This was a changing transition/cutscene with incomplete or black geometry,
+not the prior prison-window workload. Sparse reports contained only 420–568
+draws and 159–286 dropped without a host pipeline, compared with roughly 4,000
+draws in the earlier scene. No character/camera control was established. The
+lower preparation time therefore establishes neither a speedup nor gameplay
+or 120-FPS credit.
+
+Thirteen asynchronous memory-gauge observations showed 2.582–2.737 GB of
+logical mirror spans, 40.675–56.936 MiB of live staging footprints and
+52.000–55.500 MiB of scratch, with spare scratch already included. The window's
+private-commit peak was 17.570 GB; that sample had 256 MiB available system RAM
+and 9,916 system pages input per second. Across the mixed loading/transition/
+closure lifetime, private commit peaked at 17.582 GB and logical mirror spans
+at 2.779 GB. These different domains cannot be added or subtracted to identify
+the missing allocation category; logical spans are not committed or resident
+bytes, and system paging is not game-only I/O.
+
+The source and closed evidence are pinned below. Only hashes are public here;
+raw logs, images and machine-specific paths remain private.
+
+| Evidence | Commit or SHA-256 |
+|---|---|
+| Measurement source commit | `1dcd582c656a238d20e587e408a25465367c2d0b` |
+| Instrumented `host.rs` | `7AD83DC8FE53CE687891426FFB3B322342C3F98A01C7F6315D5E83D39B5171C7` |
+| Instrumented `shadow.rs` | `09B5201503C37B521DF8522CAE180D6675581AE0DC9C96CE7125AE18078FAF3D` |
+| Runtime executable | `1A4C7107CCD836C04B8B29341B8542EF54577C438BAD5BE0BDDE28C40F514440` |
+| Original closed result | `782BF60B85BA87AE16E324678906119BF369CA55BED5ABDCF871E0088912445D` |
+| ASK interval analysis | `1B2574D0F6884BE9C5A1BFEE4F95E291235C1706B0BF075E0EA062D6D46A46E5` |
+| Memory interval analysis | `46EB285893A7667905B325F5B226F19F8999E278D3F2633E2520D527D82EF810` |
+| Memory lifetime analysis | `DEC2F5807F08DE0A9A19C004F235FD4B929C8330F2590FBE57224B35C672EFF4` |
+
+## Next controlled comparison
+
+The next prepared comparison changes exactly one environment value:
+`VICTORY_ASK_FIRST=0`, retaining the same executable, ROOM80 and other settings.
+It is **unmeasured** and has no guaranteed gain: moving asking back onto the
+submitting thread may remove overlap as well as worker overhead. Its environment
+SHA-256 is `66ED7FD08A1672876E9F63FE06374BCD573DD875DBA30887DABBB317834EBD75`;
+the prepared configuration SHA-256 is
+`0388998DB8D9E3B8BC6483C6181B370FA743D0054E77BE81DF19264EA9115DBA`.
+
+A warm request was prepared but **not launched**. Another game was observed
+using the Windows GPU, so GPU tasks are held. No new trial or warm completion
+is claimed, and there is no automatic restart when RAM crosses a threshold.
+The official baseline, with 28 local progress points, is restored as the default
+selection while this work is held.
 
 Build with the pinned toolchain and upstream `dist`, fat-LTO, single codegen unit
 and `x86-64-v3` settings. Reuse private compiler dependencies, keep completed
@@ -110,10 +181,15 @@ profile, record actual shader-cache identity, and compare CPU phase costs,
 supported frame counts, draw workload, DLSS/FG health and paging. The baseline
 trial's monitor layout changed during execution, another cross-run limitation.
 
-## Next memory experiment
+## Memory attribution and held allocation experiment
 
-The bitmap run still reached 0 MiB available physical RAM and a 19.462 GB peak
-game-process private commit. The next proposed, default-off experiment gates
+The next memory investigation is authoritative title-side commit/decommit
+accounting, counting unique backing separately from alias views. The new gauges
+do not identify the dominant private-commit category or justify an allocation
+policy change. Spare and fragmented pool capacity also remain unmeasured.
+
+The bitmap run reached 0 MiB available physical RAM and a 19.462 GB peak
+game-process private commit. The proposed, default-off experiment gates
 only new speculative staging growth when the existing cached physical/commit
 headroom falls below 1 GiB. Existing committed staging slices and mandatory
 table-bound or synchronous bake uploads must remain usable. Both pooled growth
@@ -126,7 +202,7 @@ must pass its policy and required-upload checks before an isolated runtime
 trial. Measure image completeness and texture backlog alongside memory and
 frame preparation; fewer allocations alone is not success.
 
-The memory gate remains held, with no Windows deployment or runtime trial.
+The memory gate remains **HOLD**, with no Windows deployment or runtime trial.
 Review found a concrete retry prerequisite: an optional upload can set a
 command list's first-use marker before staging is available. If it then defers,
 the same list's later required use must actually retry instead of treating that
@@ -180,10 +256,11 @@ performance remain unqualified. Evidence is bound to executable, commit,
 profile, hardware and process lifetime; the running launcher recalculates when
 that evidence is updated.
 
-The experimental bitmap candidate has 26% verified local credit: 8 readiness
-points and the same 18 observed-game points. Its run showed shader-cache hits,
-but the complete warm-cache identity was not certified, so those two readiness
-points were not copied across. The scores stay attached to their own candidates.
+The experimental bitmap and closed diagnostic candidates each have 26% verified
+local credit: 8 readiness points and 18 observed-game points, with no native-FPS
+credit. Shader-cache hits did not certify complete warm-cache identity, so those
+two readiness points were not copied across. The diagnostic score is bound to
+its own executable and evidence; the restored official default retains 28%.
 
 This local percentage is not PortWatch's community formula and is not
 competitively comparable to its published leader. An upstream rating does not
