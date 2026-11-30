@@ -79,6 +79,8 @@ Required absolute paths:
 Additional fields:
 
 - candidatePath, candidateSha256, upstreamCommit.
+- candidateRuntimeFiles: optional array of `{relativePath, sha256, size}` pins for the initially configured runtime. Allowed names are victory.exe, victory.pdb, D3D12\\D3D12Core.dll and D3D12\\LICENSE.txt. A local D3D12 folder requires both SDK pins; an empty array is correct when no local SDK is used.
+- cargoPath, cargoSha256 and rustToolchainBin: the actual installed Windows x64 host Cargo/compiler bin directory used by Build Candidate. No toolchain is installed or downloaded.
 - localRepository: exact owner/name of the independently verified local fork, or empty. The legacy portWatchLocalRepository alias is accepted only when the canonical key is absent.
 - upstreamRepository: defaults to readmet3xt-lab/foxhound. The legacy portWatchUpstreamRepository alias is accepted only when the canonical key is absent.
 - localProgressInputPath and localProgressEvidenceRoots: optional automatic five-second background evidence evaluation.
@@ -139,6 +141,20 @@ Per-request acknowledgements are read from:
 The receipt has schemaVersion, requestId, action, state, message, error, accepted, completed, updatedUtc, runId and artifactPath. Both request ID and action must match before the UI accepts it. A Stop/Status receipt does not replace the active run's request ID in the main status file.
 
 A process exit is not treated as successful task completion or proof that a game stopped. The controller may remain alive independently of the launcher. An unanswered mutating action remains unresolved. A later successful explicit status reconciliation can refresh the controller-authorized action state; a timer alone never turns unknown ownership into idle.
+
+### Renderer build and immutable selection
+
+The `build` request has no new UI fields. It invokes the official host `dist` profile with two jobs, the user/source path remaps, and x86-64-v3 CPU code generation. `CARGO_ENCODED_RUSTFLAGS` preserves paths containing spaces. Inherited Cargo profile overrides and competing top-level Rust flags/wrappers are cleared. There is no explicit cross-compilation `--target`.
+
+`result.json.buildCache` records the reusable target path, its complete 64-character identity/hash and whether it already existed. Its path is `stateRoot\build-cache\<first-20-hex-of-identity>\target` to reduce MSVC output-path length. The existing identity.json must still hash to the complete key; a same-prefix/different-key collision fails without adopting or changing that cache. The identity includes repository and compiler/toolchain hashes and the effective fixed build flags, but excludes commit/run ID. `buildSourceBefore` / `buildSourceAfter` and `buildSourceUnchanged` separately certify the source used in the current build.
+
+`buildArtifactProof` contains the current log hash, matching artifact line and Cargo record. Exit0, an old file or a timestamp alone cannot qualify a candidate. The current log must report the exact apps/victory binary target, non-test optimized profile, expected dist executable, optional PDB and successful build completion. Cargo's current `fresh: true` record is valid dependency-reuse evidence.
+
+`builtCandidate` is initially staged and does not imply selection. A promoted selection points to `runs\<runId>\candidate\victory.exe` and includes `buildRunId`, `buildCacheKey`, `artifactManifestPath`, `artifactManifestSha256`, and `runtimeFiles` in addition to the existing executable/source fields. Its manifest binds the source, run, current Cargo proof and copied file hashes. Later builds can change the cache without changing previous candidate snapshots.
+
+The controller checks the paired manifest and file pins again before play/warm and before inheriting any SDK companions. Existing configured candidates without a build manifest remain supported through their executable pin and optional explicit `candidateRuntimeFiles`. PDBs come only from the current Cargo artifact. A qualified local D3D12 SDK pair is copied; Streamline remains external.
+
+Only a successful owned build with a drained root/job, unchanged build source, preserved normal files and no pending cancellation may atomically replace selected-candidate.json. `candidatePromoted: true` records that replacement. The final cancellation read precedes this atomic replacement; requests after completed selection cannot retroactively cancel it. Failed/unselected snapshots remain evidence and do not change the previous selection. Auto-submit qualification is attempted only after actual promotion.
 
 ## Requested profiles
 

@@ -49,6 +49,24 @@ A complete build receipt certifies that build and those contract checks. It does
 
 Manual compile references and the complete controller/UI schema are in [UI-CONTRACT.md](UI-CONTRACT.md).
 
+## Build the renderer candidate
+
+The launcher's **Build Candidate** action uses the existing Windows x64 host toolchain and the upstream `dist` profile: fat LTO, one code-generation unit, and `target-cpu=x86-64-v3`. The two path remaps match the [pinned upstream build script](https://github.com/readmet3xt-lab/foxhound/blob/7281175102a5c5347380e3fb550962dfe6b73986/scripts/build-launcher.ps1); the [profile is defined in Cargo.toml](https://github.com/readmet3xt-lab/foxhound/blob/7281175102a5c5347380e3fb550962dfe6b73986/Cargo.toml). The configured machine must support that CPU target. The controller uses two build jobs and clears inherited profile/flag overrides before applying those flags.
+
+Dependencies live in `stateRoot\build-cache\<first-20-hex-of-identity>\target`. The shorter directory component leaves room for MSVC's generated output paths. The complete 64-character identity is retained in receipts/manifests and checked against the existing cache; a different full identity with the same prefix is rejected. The identity covers the repository path, configured Cargo/Rust compiler and adjacent compiler DLL hashes, build profile and flags. It deliberately excludes the source commit and run ID, allowing Cargo to reuse valid dependencies across revisions. Cargo still checks changed inputs. A first `dist` build can take longer than a release build because of LTO; dependency reuse does not promise a particular build time or gameplay improvement.
+
+The mutable cache is never the selected runtime. A successful owned build must emit the exact `victory` binary artifact and a successful `build-finished` record in its own Cargo JSON log. A legitimate `fresh: true` artifact is accepted; an executable left by an earlier build without the current artifact receipt is rejected. The controller copies the reported executable, and its PDB only when reported by that same artifact, into `runs\<runId>\candidate`. Those files and their manifest are hash-pinned, marked read-only, and never overwritten by later builds.
+
+Selection occurs only after the owned root exits successfully, its job drains, source/normal-file preservation checks pass, and the final cancellation check passes. Failed, cancelled, timed-out, unclosed or changed-source builds retain the previous selection. A cancellation received before the final selection replacement is honored; a completed selection is already committed. Automatic nomination still follows the existing public-source and official service eligibility gates.
+
+If the selected runtime uses a local Agility SDK, its `D3D12\D3D12Core.dll` and `D3D12\LICENSE.txt` need exact companion pins; both are copied into the new snapshot. Missing or inconsistent pins fail the build instead of silently switching runtime implementations. With no local D3D12 folder, the new snapshot keeps the Windows runtime path. NVIDIA Streamline remains in the independently configured `streamlineDir`.
+
+Six focused build-contract fixtures exercise cache reuse, compiler/flag separation, current Cargo receipt requirements, immutable copies, failure/late-cancel selection, and companion/manifest pinning. Run them only after other managed games and builds have closed:
+
+    powershell.exe -NoProfile -File .\launcher-workbench\tests\Test-WorkbenchBuild.ps1 -OutputRoot C:\workbench-checks
+
+The fixtures parse and load the actual controller helpers, use private synthetic files and Cargo JSON, and write a named result receipt. They do not compile or launch native code. They are separate from the launcher's nine UI checks; a real renderer build is still needed to verify the installed toolchain boundary.
+
 ## Configure privately
 
 Copy or edit the generated configuration outside the repository. The public [example](workbench.config.example.json) contains placeholders, empty hashes and no credentials or private machine paths. It is intentionally not ready to launch a game.
@@ -58,12 +76,12 @@ The required setup groups are:
 | Group | Fields / purpose |
 |---|---|
 | Launcher/controller | Absolute controllerPath, stateRoot, statusPath and repositoryRoot. statusPath must be inside stateRoot. |
-| Candidate | Existing candidatePath, its exact candidateSha256, candidateLabel and the matching candidateSourceRoot. |
+| Candidate | Existing candidatePath, its exact candidateSha256, candidateLabel and the matching candidateSourceRoot. Optional candidateRuntimeFiles supplies exact companion pins for an initial local D3D12 SDK. |
 | Public repositories | localRepository is the actual owner/name of your independently published fork. The example points to cxshoutt-print/ezportz; change it for another fork, or leave it empty when unconfigured. upstreamRepository defaults to readmet3xt-lab/foxhound. |
 | Runtime inputs | Existing gameExe, cacheDir, streamlineDir, and an audited environmentPath JSON with environmentSha256. |
 | Isolated profiles | A reviewed profileHelperPath plus profileHelperSha256 and profileProofRoot. Its Prepare/Close actions must produce the preservation receipts expected by the controller. |
 | Protected normal files | protectedFiles entries with actual paths and hashes. The placeholder deliberately blocks action until configured. |
-| Existing renderer toolchain | cargoPath/cargoSha256 and, when needed, rustToolchainBin. Build Candidate uses these; nothing is installed automatically. |
+| Existing renderer toolchain | cargoPath/cargoSha256 and rustToolchainBin. Cargo must be the actual cargo.exe in that installed compiler bin directory, not a rustup shim. Build Candidate uses these; nothing is installed automatically. |
 | Runtime helper pins | ownedHelperSha256, telemetrySha256, portWatchClientSha256 and toolkitSha256; the launcher build script fills these from the copied source files. |
 | Optional sensors | nvidiaSmiPath and an accurately identified cpuName. Unsupported/unavailable sensors stay N/A. |
 | Optional embedded Lab | Verified WebView2 SDK directory, private browser-data directory, and three exact DLL hashes. |

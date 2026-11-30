@@ -99,7 +99,7 @@ function Allowed {
 function Candidate {
  $selected=Load-Json (Join-Path $stateRoot 'selected-candidate.json')
  if($selected){return $selected}
- return [pscustomobject]@{path=$cfg.candidatePath;sha256=$cfg.candidateSha256;label=$cfg.candidateLabel;commit=$cfg.upstreamCommit;sourceRoot=$cfg.candidateSourceRoot}
+ return [pscustomobject]@{path=$cfg.candidatePath;sha256=$cfg.candidateSha256;label=$cfg.candidateLabel;commit=$cfg.upstreamCommit;sourceRoot=$cfg.candidateSourceRoot;runtimeFiles=@($cfg.candidateRuntimeFiles|Where-Object{$_})}
 }
 function Idle-Status([string]$state='idle',[string]$message='Ready'){
  $c=Candidate
@@ -178,6 +178,149 @@ function Source-Stamp([string]$repo){
  try{$fingerprint=[BitConverter]::ToString($sha.ComputeHash($utf8.GetBytes(($rows -join "`n")))).Replace('-','')}finally{$sha.Dispose()}
  return [pscustomobject]@{head=$head.Trim();fingerprint=$fingerprint;files=$rows.Count}
 }
+function Build-CacheKey($identity){
+ $sha=[Security.Cryptography.SHA256]::Create()
+ try{return [BitConverter]::ToString($sha.ComputeHash($utf8.GetBytes(($identity|ConvertTo-Json -Depth 12 -Compress)))).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()}
+}
+function New-BuildPlan([string]$repo,[string]$cargo,[string]$toolchainBin,[string]$userProfile){
+ # Source revisions deliberately do not enter this identity: Cargo checks them.
+ if(-not $toolchainBin -or -not $userProfile){throw 'A pinned host toolchain and user profile are required for a dist build'}
+ $repo=[IO.Path]::GetFullPath($repo).TrimEnd('\');$cargo=[IO.Path]::GetFullPath($cargo)
+ $toolchainBin=[IO.Path]::GetFullPath($toolchainBin).TrimEnd('\')
+ if([IO.Path]::GetDirectoryName($cargo) -ine $toolchainBin -or [IO.Path]::GetFileName($cargo) -ine 'cargo.exe'){throw 'cargoPath must name cargo.exe in rustToolchainBin, not a rustup shim'}
+ Plain-Path $repo;Plain-Path $toolchainBin
+ $compiler=@($cargo,(Join-Path $toolchainBin 'rustc.exe'))+@(Get-ChildItem -LiteralPath $toolchainBin -Filter '*.dll' -File|Sort-Object Name|ForEach-Object{$_.FullName})
+ $pins=@(foreach($path in $compiler){Plain-Path $path;if(-not [IO.File]::Exists($path)){throw 'The configured compiler is incomplete'};[ordered]@{path=[IO.Path]::GetFullPath($path).ToLowerInvariant();sha256=(Hash $path)}})
+ $flags=@(('--remap-path-prefix='+[IO.Path]::GetFullPath($userProfile).TrimEnd('\')+'=~'),('--remap-path-prefix='+$repo+'=.'),'-C','target-cpu=x86-64-v3')
+ $identity=[ordered]@{schemaVersion=1;repository=$repo.ToLowerInvariant();toolchain=$pins;profile='dist';package='victory';target='host';rustFlags=$flags;jobs=2;incremental=$false;messageFormat='json-render-diagnostics'}
+ $key=Build-CacheKey $identity
+ # Keep linker output paths below the legacy Windows limit. The complete
+ # identity still keys receipts and rejects a truncated-name collision.
+ $cache=Private-Path (Join-Path $stateRoot ('build-cache\'+$key.Substring(0,20)))
+ $target=Private-Path (Join-Path $cache 'target')
+ return [pscustomobject]@{key=$key;identity=$identity;toolchainFiles=$pins;rustc=(Join-Path $toolchainBin 'rustc.exe');rustFlags=$flags;directory=$cache;target=$target;identityPath=(Join-Path $cache 'identity.json');reused=[IO.Directory]::Exists($target)}
+}
+function Open-BuildCache($plan){
+ [void][IO.Directory]::CreateDirectory((Private-Path $plan.directory))
+ if([IO.File]::Exists($plan.identityPath)){
+  if((Build-CacheKey (Load-Json $plan.identityPath)) -cne $plan.key){throw 'The private build-cache identity differs'}
+ }else{
+  if([IO.Directory]::Exists($plan.target)){throw 'A build cache without its identity cannot be adopted'}
+  Write-Json $plan.identityPath $plan.identity
+ }
+ [void][IO.Directory]::CreateDirectory((Private-Path $plan.target))
+}
+function Read-BuildArtifact([string]$log,[string]$repo,[string]$target){
+ $expected=[IO.Path]::GetFullPath((Join-Path $target 'dist\victory.exe'))
+ $pdb=[IO.Path]::GetFullPath((Join-Path $target 'dist\victory.pdb'))
+ $manifest=[IO.Path]::GetFullPath((Join-Path $repo 'apps\victory\Cargo.toml'))
+ $main=[IO.Path]::GetFullPath((Join-Path $repo 'apps\victory\src\main.rs'))
+ $artifact=$null;$finished=0;$lineNumber=0;$artifactLine=0
+ $stream=[IO.File]::Open($log,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+ try{
+  if($stream.Length -gt 134217728){throw 'Cargo artifact log exceeds the bounded reader'}
+  $reader=New-Object IO.StreamReader($stream,$utf8)
+  try{
+   while(($line=$reader.ReadLine()) -ne $null){
+    $lineNumber++;if($line.Length -gt 4194304){throw 'Cargo artifact line exceeds the bounded reader'}
+    if(-not $line.StartsWith('{')){continue}
+    try{$row=$line|ConvertFrom-Json}catch{throw 'Malformed JSON in the current Cargo artifact log'}
+    if($row.reason -ceq 'build-finished'){
+     $finished++;if($finished -ne 1 -or $row.success -isnot [bool] -or -not $row.success){throw 'Cargo did not report one successful build-finished record'}
+    }elseif($row.reason -ceq 'compiler-artifact' -and $row.target.name -ceq 'victory'){
+     if($artifact -or $finished -ne 0){throw 'Duplicate or out-of-order victory artifact'}
+     if(-not $row.package_id -or [string]$row.manifest_path -ine $manifest -or [string]$row.target.src_path -ine $main -or @($row.target.kind).Count -ne 1 -or $row.target.kind[0] -cne 'bin' -or @($row.target.crate_types).Count -ne 1 -or $row.target.crate_types[0] -cne 'bin'){throw 'Cargo artifact does not identify the expected victory binary target'}
+     if($row.profile.test -isnot [bool] -or $row.profile.test -or [string]$row.profile.opt_level -cne '3' -or $row.profile.debug_assertions -isnot [bool] -or $row.profile.debug_assertions -or @($row.features) -contains 'diagnostics'){throw 'Cargo artifact is not the expected optimized non-test binary'}
+     if($row.fresh -isnot [bool] -or [string]$row.executable -ine $expected -or @($row.filenames|Where-Object{[string]$_ -ieq $expected}).Count -ne 1){throw 'Cargo did not report the expected cache executable for this invocation'}
+     foreach($file in @($row.filenames)){if([string]$file -ine $expected -and [string]$file -ine $pdb){throw 'Unexpected binary companion in the Cargo artifact'}}
+     if(@($row.filenames|Where-Object{[string]$_ -ieq $pdb}).Count -gt 1){throw 'Duplicate PDB in the Cargo artifact'}
+     $artifact=$row;$artifactLine=$lineNumber
+    }
+   }
+  }finally{$reader.Dispose()}
+ }finally{$stream.Dispose()}
+ if(-not $artifact -or $finished -ne 1){throw 'No complete current-invocation Cargo artifact proof; an existing cached executable is insufficient'}
+ if(-not [IO.File]::Exists($expected)){throw 'Cargo reported an executable that is absent'}
+ $debugPath=$(if(@($artifact.filenames|Where-Object{[string]$_ -ieq $pdb}).Count -eq 1){$pdb}else{$null})
+ if($debugPath -and -not [IO.File]::Exists($debugPath)){throw 'Cargo reported a PDB that is absent'}
+ return [pscustomobject]@{executable=$expected;pdb=$debugPath;logSha256=(Hash $log);artifactLine=$artifactLine;artifact=$artifact;buildFinished=$true}
+}
+function Get-CandidateRuntimeFiles($candidate){
+ $root=[IO.Path]::GetDirectoryName([IO.Path]::GetFullPath([string]$candidate.path))
+ $hasManifest=[bool]$candidate.artifactManifestPath
+ if($hasManifest -ne [bool]$candidate.artifactManifestSha256){throw 'Candidate artifact manifest path/hash must be paired'}
+ if($hasManifest){
+  if([string]$candidate.artifactManifestPath -ine (Join-Path $root 'build-artifact.json')){throw 'Candidate artifact manifest is outside its snapshot'}
+  Plain-Path ([string]$candidate.artifactManifestPath);Hold ([string]$candidate.artifactManifestPath) ([string]$candidate.artifactManifestSha256)
+  $manifest=Load-Json ([string]$candidate.artifactManifestPath)
+  if($manifest.schemaVersion -ne 1 -or $manifest.buildRunId -cne $candidate.buildRunId -or $manifest.cacheKey -cne $candidate.buildCacheKey -or $manifest.commit -cne $candidate.commit -or $manifest.sourceFingerprint -cne $candidate.sourceFingerprint -or [string]$manifest.sourceRoot -ine [string]$candidate.sourceRoot -or @($manifest.runtimeFiles).Count -ne @($candidate.runtimeFiles).Count){throw 'Candidate artifact manifest does not match the selected source/run'}
+  for($i=0;$i -lt @($manifest.runtimeFiles).Count;$i++){
+   $a=$manifest.runtimeFiles[$i];$b=$candidate.runtimeFiles[$i]
+   if($a.relativePath -cne $b.relativePath -or $a.sha256 -ine $b.sha256 -or [long]$a.size -ne [long]$b.size){throw 'Candidate runtime-file pins differ from their artifact manifest'}
+  }
+ }
+ $known=@('victory.exe','victory.pdb','D3D12\D3D12Core.dll','D3D12\LICENSE.txt')
+ $seen=@{};$companions=@()
+ foreach($pin in @($candidate.runtimeFiles|Where-Object{$_})){
+  $relative=[string]$pin.relativePath
+  if($relative -cnotin $known -or $seen.ContainsKey($relative) -or [string]$pin.sha256 -notmatch '^[0-9a-fA-F]{64}$' -or $null -eq $pin.size){throw 'Invalid or duplicate candidate runtime-file pin'}
+  $seen[$relative]=$true;$path=Join-Path $root $relative;Plain-Path $path;Need-Hash $path ([string]$pin.sha256)
+  if((Get-Item -LiteralPath $path).Length -ne [long]$pin.size){throw 'Candidate runtime-file size differs'}
+  if($relative -ceq 'victory.exe'){if([string]$pin.sha256 -ine [string]$candidate.sha256){throw 'Candidate executable pin differs'}}
+  else{$companions += [pscustomobject]@{relativePath=$relative;path=$path;sha256=[string]$pin.sha256;size=[long]$pin.size}}
+ }
+ if($hasManifest -and -not $seen.ContainsKey('victory.exe')){throw 'Candidate artifact manifest lacks its executable pin'}
+ if([IO.Directory]::Exists((Join-Path $root 'D3D12')) -or $seen.ContainsKey('D3D12\D3D12Core.dll') -or $seen.ContainsKey('D3D12\LICENSE.txt')){
+  if(-not $seen.ContainsKey('D3D12\D3D12Core.dll') -or -not $seen.ContainsKey('D3D12\LICENSE.txt')){throw 'The selected D3D12 SDK requires pinned D3D12Core.dll and LICENSE.txt; refusing a silent OS-runtime fallback'}
+ }
+ return $companions
+}
+function Copy-BuildCandidate($proof,$plan,$source,$runtimeFiles,[string]$directory,[string]$runId){
+ $staging=Private-Path (Join-Path $directory 'candidate.staging');$destination=Private-Path (Join-Path $directory 'candidate')
+ if((Test-Path -LiteralPath $staging) -or (Test-Path -LiteralPath $destination)){throw 'This run already has candidate artifacts; immutable selections are never overwritten'}
+ [void][IO.Directory]::CreateDirectory($staging)
+ $inputs=@([pscustomobject]@{relativePath='victory.exe';path=$proof.executable;sha256=(Hash $proof.executable)})
+ if($proof.pdb){$inputs += [pscustomobject]@{relativePath='victory.pdb';path=$proof.pdb;sha256=(Hash $proof.pdb)}}
+ $inputs += @($runtimeFiles|Where-Object{$_.relativePath -clike 'D3D12\*'})
+ $pins=@()
+ foreach($inputFile in $inputs){
+  Plain-Path ([string]$inputFile.path);Hold ([string]$inputFile.path) ([string]$inputFile.sha256)
+  $output=Private-Path (Join-Path $staging ([string]$inputFile.relativePath))
+  [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($output))
+  [IO.File]::Copy([string]$inputFile.path,$output,$false)
+  Need-Hash $output ([string]$inputFile.sha256)
+  $pins += [ordered]@{relativePath=$inputFile.relativePath;sha256=$inputFile.sha256;size=(Get-Item -LiteralPath $output).Length}
+  [IO.File]::SetAttributes($output,([IO.File]::GetAttributes($output) -bor [IO.FileAttributes]::ReadOnly))
+ }
+ $manifest=[ordered]@{schemaVersion=1;buildRunId=$runId;cacheKey=$plan.key;sourceRoot=$plan.identity.repository;commit=$source.head;sourceFingerprint=$source.fingerprint;artifactProof=$proof;runtimeFiles=$pins}
+ $manifestPath=Join-Path $staging 'build-artifact.json'
+ $file=[IO.File]::Open($manifestPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+ try{$bytes=$utf8.GetBytes(($manifest|ConvertTo-Json -Depth 24));$file.Write($bytes,0,$bytes.Length);$file.Flush()}finally{$file.Dispose()}
+ [IO.File]::SetAttributes($manifestPath,[IO.FileAttributes]::ReadOnly)
+ [IO.Directory]::Move($staging,$destination)
+ foreach($pin in $pins){Hold (Join-Path $destination $pin.relativePath) ([string]$pin.sha256)}
+ $manifestPath=Join-Path $destination 'build-artifact.json';$manifestHash=Hash $manifestPath;Hold $manifestPath $manifestHash
+ return [ordered]@{path=(Join-Path $destination 'victory.exe');sha256=$pins[0].sha256;label=('Workbench '+$source.head.Substring(0,8));commit=$source.head;sourceRoot=$plan.identity.repository;sourceFingerprint=$source.fingerprint;buildRunId=$runId;buildCacheKey=$plan.key;artifactManifestPath=$manifestPath;artifactManifestSha256=$manifestHash;runtimeFiles=$pins}
+}
+function Build-CancelRequested($taskStatus,[string]$runId){
+ $stop=Load-Json ([string]$taskStatus.stopPath)
+ return [bool]($stop -and $stop.targetRunId -ceq $runId -and [int]$stop.controllerPid -eq [int]$taskStatus.controllerPid -and [string]$stop.controllerCreationFileTime -ceq [string]$taskStatus.controllerCreationFileTime)
+}
+function Promote-BuildCandidate($completedRun,$taskStatus){
+ if($completedRun.cancelled){$taskStatus.message='Build cancelled; previous candidate retained';return $false}
+ if($completedRun.action -cne 'build' -or $completedRun.complete -ne $true -or $completedRun.closureComplete -ne $true -or $completedRun.rootExitObserved -ne $true -or $completedRun.assignedBeforeResume -ne $true -or $null -eq $completedRun.nativeExitCode -or $completedRun.nativeExitCode -ne 0 -or $null -eq $completedRun.activeAfterDrain -or $completedRun.activeAfterDrain -ne 0 -or $completedRun.timedOut -or $completedRun.forcedChildCleanup -or $completedRun.error -or $completedRun.normalRuntimeUnchanged -ne $true -or $completedRun.normalProfileUnchanged -ne $true -or $completedRun.sourceUnchanged -ne $true -or $completedRun.buildSourceUnchanged -ne $true){throw 'Build selection requires successful owned closure and all source/preservation checks'}
+ $selection=$completedRun.builtCandidate
+ $directory=Private-Path (Join-Path $stateRoot ('runs\'+$completedRun.runId+'\candidate'))
+ if(-not $selection -or [string]$selection.path -ine (Join-Path $directory 'victory.exe') -or [string]$selection.artifactManifestPath -ine (Join-Path $directory 'build-artifact.json') -or $selection.buildRunId -cne $completedRun.runId){throw "Only this run's immutable snapshot can be selected"}
+ Need-Hash ([string]$selection.path) ([string]$selection.sha256);Need-Hash ([string]$selection.artifactManifestPath) ([string]$selection.artifactManifestSha256)
+ [void](Get-CandidateRuntimeFiles $selection)
+ # Last cancellation read is immediately before the atomic selection replacement.
+ if(Build-CancelRequested $taskStatus ([string]$completedRun.runId)){$completedRun.cancelled=$true;$taskStatus.message='Build cancelled before selection; previous candidate retained';return $false}
+ Write-Json (Join-Path $stateRoot 'selected-candidate.json') $selection
+ $completedRun.candidatePromoted=$true;$taskStatus.candidateLabel=$selection.label;$taskStatus.candidateCommit=$selection.commit;$taskStatus.runtimeSha256=$selection.sha256
+ $taskStatus.message='Verified dist candidate selected for the next isolated session'
+ return $true
+}
 function Pulse {
  $status.updatedUtc=Utc
  $status.history=@(Get-WorkbenchHistory);$status.outbox=@(Outbox)
@@ -254,6 +397,7 @@ try {
   $program=[string]$candidate.path;$working=[string]$candidate.sourceRoot;$timeoutSeconds=0
   if($Action -in @('play','benchmark','warm')){
    Hold ([string]$candidate.path) ([string]$candidate.sha256)
+   foreach($runtimeFile in @(Get-CandidateRuntimeFiles $candidate)){Hold ([string]$runtimeFile.path) ([string]$runtimeFile.sha256)}
    Hold ([string]$cfg.environmentPath) ([string]$cfg.environmentSha256)
    Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue|ForEach-Object{Remove-Item ('Env:'+$_.Name)}
    $values=Load-Json ([string]$cfg.environmentPath)
@@ -303,13 +447,21 @@ try {
    }
   } elseif($Action -eq 'build'){
    $program=[string]$cfg.cargoPath;Hold $program ([string]$cfg.cargoSha256)
-   $working=[string]$cfg.repositoryRoot
+   $working=[IO.Path]::GetFullPath([string]$cfg.repositoryRoot).TrimEnd('\')
    $buildSource=Source-Stamp $working;$run.buildSourceBefore=$buildSource
-   $target=Join-Path $runDir 'target'
-   $env:CARGO_BUILD_JOBS='2';$env:CARGO_TARGET_DIR=$target
-   if($cfg.rustToolchainBin){$env:PATH=[string]$cfg.rustToolchainBin+';'+$env:PATH;$env:RUSTC=Join-Path ([string]$cfg.rustToolchainBin) 'rustc.exe'}
-   $arguments='build --locked --release -p victory --target x86_64-pc-windows-msvc'
-   $timeoutSeconds=3600;$status.state='building';$status.message='Building an isolated release candidate';$status.canCancel=$true;$status.allowedActions=@('status','cancel')
+   $buildPlan=New-BuildPlan $working $program ([string]$cfg.rustToolchainBin) ([string]$env:USERPROFILE)
+   foreach($compiler in $buildPlan.toolchainFiles){Hold ([string]$compiler.path) ([string]$compiler.sha256)}
+   $buildRuntimeFiles=@(Get-CandidateRuntimeFiles $candidate)
+   foreach($runtimeFile in $buildRuntimeFiles){Hold ([string]$runtimeFile.path) ([string]$runtimeFile.sha256)}
+   Open-BuildCache $buildPlan
+   $target=$buildPlan.target;$run.buildCache=[ordered]@{key=$buildPlan.key;target=$target;reused=$buildPlan.reused;identity=$buildPlan.identity}
+   # Match upstream's host dist build. Encoded flags preserve remap paths with spaces.
+   Get-ChildItem Env:|Where-Object{$_.Name -match '^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_RUSTFLAGS|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_TARGET|CARGO_BUILD_TARGET_DIR|CARGO_PROFILE_.*)$'}|ForEach-Object{Remove-Item ('Env:'+$_.Name)}
+   $env:CARGO_BUILD_JOBS='2';$env:CARGO_TARGET_DIR=$target;$env:CARGO_INCREMENTAL='0'
+   $env:CARGO_ENCODED_RUSTFLAGS=$buildPlan.rustFlags -join [char]31
+   $env:PATH=[string]$cfg.rustToolchainBin+';'+$env:PATH;$env:RUSTC=$buildPlan.rustc
+   $arguments='build --profile dist --locked -p victory --message-format=json-render-diagnostics --target-dir '+(Quote $target)
+   $timeoutSeconds=3600;$status.state='building';$status.message='Building an optimized dist candidate with reusable dependencies';$status.canCancel=$true;$status.allowedActions=@('status','cancel')
   }
   $stdout=Join-Path $runDir 'stdout.log';$stderr=Join-Path $runDir 'stderr.log'
   $run.stdout=$stdout;$run.stderr=$stderr;$run.program=$program;$run.arguments=$arguments
@@ -356,10 +508,9 @@ try {
   if($Action -eq 'build' -and -not $run.cancelled){
    $after=Source-Stamp $working
    if($after.head -cne $buildSource.head -or $after.fingerprint -cne $buildSource.fingerprint){throw 'Source changed while the candidate was compiling'}
-   $built=Join-Path $target 'x86_64-pc-windows-msvc\release\victory.exe'
-   if(-not (Test-Path -LiteralPath $built)){throw 'Build succeeded without the expected runtime'}
-   $selection=[ordered]@{path=$built;sha256=(Hash $built);label=('Workbench '+$after.head.Substring(0,8));commit=$after.head;sourceRoot=$working;sourceFingerprint=$after.fingerprint;buildRunId=$id}
-   $run.builtCandidate=$selection;$status.message='Candidate built and selected for the next isolated session'
+   $run.buildArtifactProof=Read-BuildArtifact $stdout $working $target
+   $run.builtCandidate=Copy-BuildCandidate $run.buildArtifactProof $buildPlan $after $buildRuntimeFiles $runDir $id
+   $status.message='Dist candidate staged; checking preservation before selection'
   }
   $run.complete=$true
  }
@@ -387,12 +538,15 @@ try {
  } elseif(-not $profilePrepared){$run.normalProfileUnchanged=$true}
  try{$run.normalRuntimeUnchanged=(@($normal|Where-Object{(Hash $_.path) -ine $_.sha256}).Count -eq 0)}catch{$run.normalRuntimeUnchanged=$false}
  try{if($source){$after=Source-Stamp ([string]$candidate.sourceRoot);$run.sourceAfter=$after;$run.sourceUnchanged=($after.head -ceq $source.head -and $after.fingerprint -ceq $source.fingerprint)}else{$run.sourceUnchanged=$true}}catch{$run.sourceUnchanged=$false}
+ if($buildSource){
+  try{$after=Source-Stamp $working;$run.buildSourceAfter=$after;$run.buildSourceUnchanged=($after.head -ceq $buildSource.head -and $after.fingerprint -ceq $buildSource.fingerprint)}catch{$run.buildSourceUnchanged=$false}
+  if(-not $run.buildSourceUnchanged){$run.complete=$false;if(-not $run.error){$run.error='Build source changed before candidate selection'}}
+ }
  if(-not $run.normalRuntimeUnchanged -or -not $run.normalProfileUnchanged -or -not $run.sourceUnchanged){$run.complete=$false;if(-not $run.error){$run.error='Preservation check did not pass'}}
  if($run.complete -and $run.closureComplete -and $run.builtCandidate){
   try{
-   Write-Json (Join-Path $stateRoot 'selected-candidate.json') $run.builtCandidate
-   $run.candidatePromoted=$true;$status.candidateLabel=$run.builtCandidate.label;$status.candidateCommit=$run.builtCandidate.commit
-   if($request.autoSubmit -eq $true){try{Queue-Nomination}catch{$run.nominationQueueError=$_.Exception.Message}}
+   $promoted=Promote-BuildCandidate $run $status
+   if($promoted -and $request.autoSubmit -eq $true){try{Queue-Nomination}catch{$run.nominationQueueError=$_.Exception.Message}}
   }catch{$run.complete=$false;$run.error=$_.Exception.Message}
  }
  if($telemetry){$telemetry.Dispose()}
